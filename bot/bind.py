@@ -42,14 +42,10 @@ def bind_body(client_order_id):
     }
 
 
-def load_keys(path=None):
-    """Read the mode-600 keys file into a dict; never log its values."""
-    target = Path(path) if path is not None else KEYS_PATH
-    mode = stat.S_IMODE(target.stat().st_mode)
-    if mode != 0o600:
-        raise PermissionError(f"{target} has mode {mode:o}; expected 600")
+def parse_env(text):
+    """Parse KEY=VALUE lines, skipping blanks/comments and outer quotes."""
     values = {}
-    for raw in target.read_text(encoding="utf-8").splitlines():
+    for raw in text.splitlines():
         line = raw.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
@@ -62,6 +58,15 @@ def load_keys(path=None):
         if name:
             values[name] = value
     return values
+
+
+def load_keys(path=None):
+    """Read the mode-600 keys file into a dict; never log its values."""
+    target = Path(path) if path is not None else KEYS_PATH
+    mode = stat.S_IMODE(target.stat().st_mode)
+    if mode != 0o600:
+        raise PermissionError(f"{target} has mode {mode:o}; expected 600")
+    return parse_env(target.read_text(encoding="utf-8"))
 
 
 def _need(keys, name):

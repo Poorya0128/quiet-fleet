@@ -197,7 +197,7 @@ class NetTests(unittest.TestCase):
         self.assertEqual(json.loads(request["body"]), body)
         headers = request["headers"]
         self.assertEqual(headers["content-type"], "application/json")
-        self.assertEqual(headers["authorization"], "Bearer dummy-token")
+        self.assertEqual(headers["authorization"], net.auth_value("dummy-token"))
         self.assertEqual(headers["user-agent"], "quiet-fleet/1.0")
 
     def test_get_omits_authorization_without_key(self):

@@ -1,6 +1,7 @@
 """Contract discovery and Polymarket order books."""
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from urllib.parse import quote, unquote, urlencode, urlsplit
@@ -49,18 +50,46 @@ def parse_outcomes(value):
     return _as_list(value)
 
 
-def token_ids(gamma):
-    """Return (yes_token, no_token) for a Gamma market, or None."""
+def _token_list(gamma):
     key = "positionIds" if gamma.get("version") == "v2" else "clobTokenIds"
     ids = _as_list(gamma.get(key))
+    if not isinstance(ids, list) or not ids:
+        return None
+    if not all(isinstance(item, str) and item for item in ids):
+        return None
+    return ids
+
+
+def token_ids(gamma):
+    """Return (yes_token, no_token) for a Gamma market, or None."""
+    ids = _token_list(gamma)
     if ids is None or len(ids) < 2:
         return None
-    yes_token, no_token = ids[0], ids[1]
-    if not isinstance(yes_token, str) or not yes_token:
+    return ids[0], ids[1]
+
+
+def outcome_map(gamma):
+    """Map lower-case Gamma outcome labels to token ids by index."""
+    outcomes = parse_outcomes(gamma.get("outcomes"))
+    ids = _token_list(gamma)
+    if outcomes is None or ids is None or len(outcomes) != len(ids):
         return None
-    if not isinstance(no_token, str) or not no_token:
-        return None
-    return yes_token, no_token
+    mapping = {}
+    for label, token in zip(outcomes, ids):
+        if not isinstance(label, str) or not label.strip():
+            return None
+        mapping[label.strip().lower()] = token
+    return mapping or None
+
+
+def event_slug(gamma):
+    """Return the first Gamma event slug when it is a non-empty string."""
+    events = gamma.get("events")
+    if isinstance(events, list) and events and isinstance(events[0], dict):
+        slug = events[0].get("slug")
+        if isinstance(slug, str) and slug.strip():
+            return slug.strip()
+    return ""
 
 
 def gamma_slug(url):
@@ -252,37 +281,67 @@ def _gamma_candidate(gamma):
         return None
     if gamma.get("acceptingOrders") is not True:
         return None
-    if parse_outcomes(gamma.get("outcomes")) != ["Yes", "No"]:
-        return None
-    tokens = token_ids(gamma)
+    mapping = outcome_map(gamma)
     times = end_times(gamma)
-    if tokens is None or times is None:
+    if mapping is None or times is None:
         return None
-    return tokens, times
+    return mapping, times
+
+
+def _record_side(record, mapping):
+    label = record.get("outcome")
+    if isinstance(label, str) and label.strip():
+        return label.strip().upper(), mapping.get(label.strip().lower())
+    symbol = str(record.get("symbol") or "").upper()
+    for side in ("YES", "NO"):
+        if f"_{side}." in symbol:
+            return side, mapping.get(side.lower())
+    return "", None
+
+
+def _fetch_gamma(slug):
+    try:
+        return slug, _gamma(slug)
+    except net.Down:
+        return slug, None
 
 
 def scan(now):
     """Discover every usable market side with a live book as rules.Row."""
     records = _market_records(_asset_symbols(_listed_assets()))
+    groups = _group_markets(records)
+    slugs = list(groups)
+    gammas = {}
+    if slugs:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            for slug, gamma in pool.map(_fetch_gamma, slugs):
+                gammas[slug] = gamma
     candidates = []
-    for slug, group in _group_markets(records).items():
-        gamma = _gamma(slug)
+    for slug in slugs:
+        gamma = gammas.get(slug)
         checked = _gamma_candidate(gamma) if gamma else None
         if checked is None:
             continue
-        tokens, (end, game_start) = checked
-        sides = _side_symbols(group)
-        info = (slug, _question(group), rules.theme(slug))
-        for index, side in enumerate(("YES", "NO")):
-            symbol = sides.get(side)
-            if symbol:
-                candidates.append(
-                    (info, side, symbol, tokens[index], end, game_start)
-                )
-    tokens = [candidate[3] for candidate in candidates]
+        mapping, (end, game_start) = checked
+        ev_slug = event_slug(gamma)
+        theme_name = rules.theme(slug, ev_slug)
+        question = _question(groups[slug])
+        for record in groups[slug]:
+            side, token = _record_side(record, mapping)
+            symbol = record.get("symbol")
+            if not side or not token:
+                continue
+            if not isinstance(symbol, str) or not symbol:
+                continue
+            candidates.append(
+                (slug, question, theme_name, ev_slug, side, symbol,
+                 token, end, game_start)
+            )
+    tokens = list(dict.fromkeys(candidate[6] for candidate in candidates))
     book_map = books(tokens) if tokens else {}
     rows = []
-    for (slug, question, theme), side, symbol, token, end, start in candidates:
+    for (slug, question, theme_name, ev_slug, side, symbol,
+         token, end, start) in candidates:
         bids, asks = book_map.get(token, ((), ()))
         if not bids or not asks:
             continue
@@ -293,7 +352,8 @@ def scan(now):
             rules.Row(
                 slug=slug, symbol=symbol, side=side, question=question,
                 token=token, end=end, game_start=start,
-                bid=bid, ask=ask, asks=list(asks), theme=theme,
+                bid=bid, ask=ask, asks=list(asks), theme=theme_name,
+                event_slug=ev_slug,
             )
         )
     return rows

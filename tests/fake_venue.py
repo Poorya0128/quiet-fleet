@@ -5,6 +5,7 @@ from copy import deepcopy
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 
+from bot.net import Down
 from bot.venue import Refused
 
 
@@ -40,21 +41,31 @@ def _levels(pairs):
 class FakeVenue:
     """Hold cash, positions, orders and a two-sided book in memory.
 
-    levels is a list of (offset, size) pairs around bid/ask; explicit
-    bids/asks lists override it. crash_before_submit raises Crash before
-    recording a new order; crash_after_accept records and fills it, then
-    raises Crash. hook(method, stage) runs before and after every call
-    so tests can inject faults or crashes at any venue request.
+    book_levels is a sequence of (offset_from_ask, size) pairs around
+    bid/ask; explicit bids/asks lists override it. crash_before_submit
+    raises Crash before recording a new order; crash_after_accept records
+    and fills it, then raises Crash. hook(method, stage) runs before and
+    after every call. Fault injection uses rng with fault_rate and
+    post_accept_share, raising Down before or after recording an order.
     """
 
-    def __init__(self, cash="100000", bid="0.88", ask="0.885",
-                 levels=None, bids=None, asks=None, position=None,
-                 instrument=None, hook=None):
+    def __init__(self, cash="100000", book_levels=None, rng=None,
+                 fault_rate=0.0, post_accept_share=0.5, max_qty_cap=None,
+                 disputed=False, *, bid="0.88", ask="0.885", levels=None,
+                 bids=None, asks=None, position=None, instrument=None,
+                 hook=None):
         self.cash = _d(cash)
         self.starting_cash = self.cash
         self.base_bid = _d(bid)
         self.base_ask = _d(ask)
         self.hook = hook
+        self.rng = rng
+        self.fault_rate = float(fault_rate)
+        self.post_accept_share = float(post_accept_share)
+        self.max_qty_cap = (
+            None if max_qty_cap is None else _d(max_qty_cap)
+        )
+        self.disputed = bool(disputed)
         self.crash_before_submit = 0
         self.crash_after_accept = 0
         self._seq = 0
@@ -67,15 +78,17 @@ class FakeVenue:
         self.instruments = {}
         self.instrument_overrides = dict(instrument or {})
         self.positions_data = {}
+        if levels is not None and book_levels is None:
+            book_levels = levels
         if bids is None or asks is None:
-            if levels is None:
-                levels = [("0", "10000000")]
+            if book_levels is None:
+                book_levels = [("0", "10000000")]
             if asks is None:
                 asks = [(self.base_ask + _d(off), size)
-                        for off, size in levels]
+                        for off, size in book_levels]
             if bids is None:
                 bids = [(self.base_bid - _d(off), size)
-                        for off, size in levels]
+                        for off, size in book_levels]
         self.asks = sorted(_levels(asks), key=lambda level: level[0])
         self.bids = sorted(_levels(bids), key=lambda level: -level[0])
         if position:
@@ -310,6 +323,28 @@ class FakeVenue:
         }
         return order
 
+    def _roll_fault(self):
+        if self.rng is None or self.fault_rate <= 0:
+            return None
+        if self.rng.random() >= self.fault_rate:
+            return None
+        if self.rng.random() < self.post_accept_share:
+            return "post"
+        return "pre"
+
+    def _check_refusals(self, body):
+        if self.disputed:
+            details = {"reason": "market_disputed"}
+            raise Refused(422, "order_refused", "market_disputed", details)
+        if self.max_qty_cap is None or body.get("side") != "buy":
+            return
+        if _d(body["qty"]) > self.max_qty_cap:
+            details = {
+                "reason": "volume_cap",
+                "max_qty": _s(self.max_qty_cap),
+            }
+            raise Refused(422, "order_refused", "volume_cap", details)
+
     def submit(self, body):
         self._begin("submit")
         if self.crash_before_submit > 0:
@@ -327,6 +362,11 @@ class FakeVenue:
             self._end("submit")
             return deepcopy(existing["answer"])
         self._validate(body)
+        self._check_refusals(body)
+        fault = self._roll_fault()
+        if fault == "pre":
+            self._end("submit")
+            raise Down("fake pre-accept fault")
         body_copy = deepcopy(body)
         order = self._new_order(body_copy)
         answer = {
@@ -341,6 +381,8 @@ class FakeVenue:
         if self.crash_after_accept > 0:
             self.crash_after_accept -= 1
             raise Crash("crash after accept")
+        if fault == "post":
+            raise Down("fake post-accept fault")
         return deepcopy(answer)
 
     def order(self, oid):

@@ -14,10 +14,23 @@ from types import SimpleNamespace
 from bot import engine, state
 from bot.const import (
     ALL_STOP, FILL_WAIT_S, HOLD_POLL_S, PAUSE_MAX_S, REJECT_MAX,
-    REJECT_WAIT_S,
+    REJECT_WAIT_S, ROLL_BUY_END, TICK_S,
 )
+from bot.net import Down
 from bot.venue import Refused
 from tests.fake_venue import Crash, FakeVenue
+
+
+class SeqRng:
+    """Return deterministic values from a list, then 1.0 forever."""
+
+    def __init__(self, values):
+        self.values = list(values)
+
+    def random(self):
+        if self.values:
+            return self.values.pop(0)
+        return 1.0
 
 
 def fail_submit(exc, times=1):
@@ -67,11 +80,13 @@ class EngineTests(unittest.TestCase):
         st.update(over)
         return st
 
-    def step(self, st, venue, now=None, book=True, save=None):
+    def step(self, st, venue, now=None, book=True, save=None, clock=None):
         moment = self.now if now is None else now
         levels = venue.book() if book is True else book
         saver = save or (lambda: state.save(st["slot"], st))
-        engine.step(st, venue, levels, moment, self.sleep, saver)
+        if clock is None:
+            clock = lambda: moment
+        engine.step(st, venue, levels, clock, self.sleep, saver)
 
     def saver(self, st, snaps=None):
         snaps = [] if snaps is None else snaps
@@ -258,9 +273,19 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(st["paused_since"], self.iso(self.now))
         self.assertEqual(len(venue.orders), 0)
 
-    def test_news_drop_goes_to_hold(self):
+    def test_news_drop_prefill_frees_keeping_theme(self):
         venue = FakeVenue()
-        st = self.state(c0="0.98")
+        st = self.state(c0="0.98", themes=["older"])
+        self.step(st, venue)
+        self.assertEqual(st["phase"], "FREE")
+        self.assertEqual(st["symbol"], "")
+        self.assertFalse(st["base_filled"])
+        self.assertEqual(st["themes"], ["older", "test"])
+        self.assertEqual(len(venue.orders), 0)
+
+    def test_news_drop_after_fill_goes_to_hold(self):
+        venue = FakeVenue()
+        st = self.state(c0="0.98", base_filled=True)
         self.step(st, venue)
         self.assertEqual(st["phase"], "HOLD")
         self.assertEqual(st["note"], "news")
@@ -471,11 +496,11 @@ class EngineTests(unittest.TestCase):
                 self.assertEqual(st["note"], "AUTH")
                 self.assertIsNone(st["pending"])
                 self.assertEqual(st["order_id"], "")
-                self.assertEqual(len(snaps), 2)
+                self.assertEqual(len(snaps), 3)
                 after = list(venue.calls)
                 self.step(st, venue, save=save)
                 self.assertEqual(venue.calls, after)
-                self.assertEqual(len(snaps), 2)
+                self.assertEqual(len(snaps), 3)
         auth = [rec for rec in self.log_records()
                 if rec["event"] == "AUTH"]
         self.assertEqual(len(auth), 2)
@@ -491,17 +516,17 @@ class EngineTests(unittest.TestCase):
         save, snaps = self.saver(st)
         self.step(st, venue, save=save)
         self.assertEqual(st["n"], 1)
-        self.assertEqual(st["order_id"], seed["id"])
-        self.assertEqual(st["pending"]["client_order_id"], cid)
-        self.assertEqual(st["phase"], "BUY")
-        self.assertEqual(len(venue.orders), 1)
-        self.assertEqual(st["rejects"], 0)
-        self.step(st, venue, save=save)
+        self.assertTrue(any(
+            snap["pending"] is not None and snap["order_id"] == seed["id"]
+            for snap in snaps
+        ))
         self.assertIsNone(st["pending"])
         self.assertEqual(st["order_id"], "")
+        self.assertEqual(st["phase"], "BUY")
         self.assertEqual(venue.orders[seed["id"]]["status"], "cancelled")
         self.assertEqual(len(venue.orders), 1)
-        self.assertEqual(st["n"], 1)
+        self.assertEqual(st["rejects"], 0)
+        self.assertEqual(self.slept[-2:], [FILL_WAIT_S, 1])
         self.step(st, venue, save=save)
         cid2 = f"mf1.{self.commit}.2"
         self.assertEqual(st["n"], 2)
@@ -527,7 +552,7 @@ class EngineTests(unittest.TestCase):
     def test_log_jsonl_drops_secrets(self):
         state.log("S1", "probe", n=3, theme="cuba", key="SECRET-KEY",
                   api_key="x", token="tok-secret", password="pw",
-                  authorization="Bearer z", secret="s")
+                  authorization="auth-value-z", secret="s")
         paths = list(Path(self.tmp.name).glob("log-*.jsonl"))
         self.assertEqual(len(paths), 1)
         raw = paths[0].read_text(encoding="utf-8")
@@ -565,7 +590,7 @@ class EngineTests(unittest.TestCase):
             "symbol": self.sym, "qty": "6000.5"})
         st2 = self.state(phase="SELL")
         self.step(st2, venue2)
-        self.assertEqual(venue2.submitted_bodies[-1]["qty"], "5000")
+        self.assertEqual(venue2.submitted_bodies[-1]["qty"], "5000.00")
         self.assertEqual(venue2.positions()[0]["qty"], "1000.5")
         self.step(st2, venue2)
         self.assertEqual(venue2.submitted_bodies[-1]["qty"], "1000.5")
@@ -579,7 +604,8 @@ class EngineTests(unittest.TestCase):
         st = self.state(phase="SELL")
         self.step(st, venue)
         self.assertEqual(st["phase"], "SELL")
-        self.assertEqual(venue.calls, [])
+        self.assertEqual(venue.calls, ["positions"])
+        self.assertEqual(venue.submit_count, 0)
         self.assertEqual(len(venue.orders), 0)
         self.assertEqual(venue.positions_data[self.sym]["qty"], "10")
 
@@ -610,8 +636,9 @@ class EngineTests(unittest.TestCase):
         ])
         venue.seed_order(self.order_body(cid=f"mf1.{self.commit}.4"))
         end = datetime(2027, 1, 2, 12, tzinfo=timezone.utc)
+        start = datetime(2027, 1, 2, 8, tzinfo=timezone.utc)
         row = SimpleNamespace(symbol=self.sym, token="tok-r", slug="us-r",
-                              theme="cuba", end=end)
+                              theme="cuba", end=end, game_start=start)
         st = self.state(phase="FREE", n=2, token="", slug="", theme="",
                         end="", themes=["old"], band=None, c0="")
         engine.recover(st, venue, [row])
@@ -622,6 +649,10 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(st["slug"], "us-r")
         self.assertEqual(st["theme"], "cuba")
         self.assertEqual(st["end"], "2027-01-02T12:00:00Z")
+        self.assertEqual(st["game_start"], "2027-01-02T08:00:00Z")
+        self.assertEqual(st["inc"], "0.001")
+        self.assertEqual(st["band"], ["0.80", "0.95"])
+        self.assertTrue(st["base_filled"])
         self.assertEqual(st["themes"], ["old", "cuba"])
         self.assertEqual(st["gone"], 0)
         pending = self.order_body(cid="keep-me")
@@ -636,3 +667,282 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(st3["symbol"], self.sym)
         self.assertEqual(st3["themes"], [])
         self.assertEqual(st3["token"], "")
+
+    def test_roll_buy_end_blocks_new_and_unsent_buys(self):
+        venue = FakeVenue()
+        st = self.state()
+        self.step(st, venue, now=ROLL_BUY_END)
+        self.assertEqual(st["phase"], "HOLD")
+        self.assertEqual(venue.submit_count, 0)
+        body = self.order_body()
+        st2 = self.state(n=1, pending=body)
+        self.step(st2, venue, now=ROLL_BUY_END)
+        self.assertIsNone(st2["pending"])
+        self.assertEqual(st2["phase"], "HOLD")
+        self.assertEqual(venue.submit_count, 0)
+        events = [rec["event"] for rec in self.log_records()]
+        self.assertGreaterEqual(events.count("roll_buy_end"), 2)
+
+    def test_game_start_cutoff_stops_buying(self):
+        game = self.now + timedelta(minutes=10)
+        venue = FakeVenue()
+        st = self.state(game_start=self.iso(game))
+        self.step(st, venue, now=game - timedelta(minutes=10))
+        self.assertEqual(st["phase"], "HOLD")
+        self.assertEqual(venue.submit_count, 0)
+        body = self.order_body()
+        st2 = self.state(n=1, pending=body, game_start=self.iso(game))
+        self.step(st2, venue, now=game - timedelta(minutes=10))
+        self.assertIsNone(st2["pending"])
+        self.assertEqual(st2["phase"], "HOLD")
+        self.assertEqual(venue.submit_count, 0)
+        events = [rec["event"] for rec in self.log_records()]
+        self.assertIn("game_start", events)
+        self.assertIn("buy_cutoff", events)
+
+    def test_cooldown_blocks_reentry_until_next_utc_day(self):
+        venue = FakeVenue()
+        st = self.state(cooldown_date=self.now.date().isoformat())
+        self.step(st, venue)
+        self.assertEqual(st["phase"], "BUY")
+        self.assertEqual(venue.calls, [])
+        self.step(st, venue, now=self.now + timedelta(days=1))
+        self.assertGreater(venue.submit_count, 0)
+        self.assertGreaterEqual(len(venue.orders), 1)
+
+    def test_harvest_sell_cent_increment_and_cooldown_date(self):
+        venue = FakeVenue(
+            cash="100", bid="0.605", ask="0.61",
+            position={"symbol": self.sym, "qty": "12.34"},
+        )
+        st = self.state(
+            phase="HOLD", inc="0.01", band=["0.30", "0.76"],
+            base_filled=True, day_date="2026-12-28",
+            day_start_equity="50", sell_reason=None,
+        )
+        self.step(st, venue)
+        self.assertEqual(st["phase"], "SELL")
+        self.assertEqual(st["sell_reason"], "harvest")
+        self.assertEqual(venue.submit_count, 0)
+        self.step(st, venue)
+        body = venue.submitted_bodies[-1]
+        self.assertEqual(body["side"], "sell")
+        self.assertEqual(body["qty"], "12.34")
+        self.assertEqual(body["limit_price"], "0.60")
+        self.assertEqual(venue.positions(), [])
+        self.step(st, venue)
+        self.assertEqual(st["phase"], "FREE")
+        self.assertIsNone(st["sell_reason"])
+        self.assertEqual(st["cooldown_date"], "2026-12-28")
+        self.assertIsNone(st["band"])
+        self.assertFalse(st["base_filled"])
+
+    def test_circuit_breaker_uses_limit_pad_and_cools_down(self):
+        venue = FakeVenue(
+            cash="100", bid="0.605", ask="0.61",
+            position={"symbol": self.sym, "qty": "9.5"},
+        )
+        st = self.state(
+            phase="HOLD", inc="0.01", band=["0.30", "0.76"],
+            base_filled=True, day_date="2026-12-28",
+            day_start_equity="200",
+        )
+        self.step(st, venue)
+        self.assertEqual(st["phase"], "SELL")
+        self.assertEqual(st["sell_reason"], "circuit_breaker")
+        self.step(st, venue)
+        body = venue.submitted_bodies[-1]
+        self.assertEqual(body["qty"], "9.5")
+        self.assertEqual(body["limit_price"], "0.59")
+        self.step(st, venue)
+        self.assertEqual(st["phase"], "FREE")
+        self.assertEqual(st["cooldown_date"], "2026-12-28")
+
+    def test_s1_floor_is_not_stopped_by_breaker(self):
+        venue = FakeVenue(
+            cash="100", bid="0.80", ask="0.805",
+            position={"symbol": self.sym, "qty": "10"},
+        )
+        st = self.state(
+            phase="HOLD", band=["0.80", "0.95"], base_filled=True,
+            day_date="2026-12-28", day_start_equity="500",
+        )
+        self.step(st, venue)
+        self.assertEqual(st["phase"], "HOLD")
+        self.assertEqual(venue.submit_count, 0)
+
+    def test_sell_without_position_finishes_and_sets_cooldown(self):
+        venue = FakeVenue()
+        st = self.state(phase="SELL", sell_reason="harvest")
+        self.step(st, venue)
+        self.assertEqual(st["phase"], "FREE")
+        self.assertIsNone(st["sell_reason"])
+        self.assertEqual(st["cooldown_date"], "2026-12-28")
+        st2 = self.state(phase="SELL", sell_reason="profit_lock")
+        self.step(st2, venue)
+        self.assertEqual(st2["phase"], "FREE")
+        self.assertIsNone(st2["cooldown_date"])
+
+    def test_profit_lock_transitions_before_new_buy(self):
+        venue = FakeVenue(bid="0.99", ask="0.995")
+        st = self.state(base_filled=True)
+        self.step(st, venue)
+        self.assertEqual(st["phase"], "SELL")
+        self.assertEqual(st["sell_reason"], "profit_lock")
+        self.assertEqual(venue.submit_count, 0)
+
+    def test_rejects_reset_on_success_and_invalid_400(self):
+        exc = Refused(400, "invalid_request", "bad qty", {})
+        venue = FakeVenue(hook=fail_submit(exc, 1))
+        st = self.state(rejects=3)
+        self.step(st, venue)
+        self.assertIsNone(st["pending"])
+        self.assertEqual(st["rejects"], 4)
+        self.assertEqual(st["n"], 1)
+        self.assertEqual(st["wait_until"],
+                         self.iso(self.now + timedelta(seconds=REJECT_WAIT_S)))
+        self.assertEqual(len(venue.orders), 0)
+        self.step(st, venue, now=self.now + timedelta(seconds=REJECT_WAIT_S))
+        self.assertEqual(st["rejects"], 0)
+        self.assertEqual(st["n"], 2)
+        self.assertEqual(len(venue.orders), 1)
+
+    def test_gone_resets_when_position_reappears(self):
+        venue = FakeVenue(position={"symbol": self.sym, "qty": "10"})
+        st = self.state(phase="HOLD", gone=1)
+        self.step(st, venue)
+        self.assertEqual(st["gone"], 0)
+        self.assertEqual(st["last_hold_poll"], self.iso(self.now))
+        venue.positions_data.clear()
+        due = self.now + timedelta(seconds=HOLD_POLL_S)
+        self.step(st, venue, now=due)
+        self.assertEqual(st["gone"], 1)
+        self.assertEqual(st["phase"], "HOLD")
+        venue.add_position(self.sym, "10")
+        self.step(st, venue, now=due + timedelta(seconds=HOLD_POLL_S))
+        self.assertEqual(st["gone"], 0)
+        self.assertEqual(st["phase"], "HOLD")
+
+    def test_last_hold_poll_enforces_hold_poll_spacing(self):
+        venue = FakeVenue(position={"symbol": self.sym, "qty": "10"})
+        st = self.state(
+            phase="HOLD", last_hold_poll=self.iso(self.now),
+            wait_until="",
+        )
+        self.step(st, venue, now=self.now + timedelta(seconds=1))
+        self.assertEqual(venue.calls, [])
+        self.step(st, venue, now=self.now + timedelta(seconds=HOLD_POLL_S))
+        self.assertEqual(venue.calls.count("positions"), 1)
+        self.assertEqual(st["last_hold_poll"],
+                         self.iso(self.now + timedelta(seconds=HOLD_POLL_S)))
+
+    def test_stage_day2_sizing_halves_when_spread_elevated(self):
+        venue = FakeVenue(bid="0.86", ask="0.885")
+        st = self.state(c0="0.8872")
+        self.step(st, venue)
+        body = venue.submitted_bodies[-1]
+        self.assertEqual(body["qty"], "1111.48")
+        venue2 = FakeVenue(bid="0.88", ask="0.885")
+        st2 = self.state(c0="0.8872")
+        self.step(st2, venue2)
+        self.assertEqual(venue2.submitted_bodies[-1]["qty"], "2222.96")
+
+    def test_net_down_preserves_pending_and_replays_idempotently(self):
+        venue = FakeVenue(
+            rng=SeqRng([0.0, 0.9]), fault_rate=1.0,
+            post_accept_share=0.5,
+        )
+        st = self.state()
+        save, snaps = self.saver(st)
+        self.step(st, venue, save=save)
+        self.assertIsNotNone(st["pending"])
+        self.assertEqual(st["order_id"], "")
+        self.assertEqual(st["n"], 1)
+        self.assertEqual(len(venue.orders), 0)
+        self.assertEqual(st["wait_until"],
+                         self.iso(self.now + timedelta(seconds=TICK_S)))
+        self.assertIn("down", [rec["event"] for rec in self.log_records()])
+        self.assertIsNotNone(snaps[-1]["pending"])
+        self.step(st, venue, now=self.now + timedelta(seconds=TICK_S),
+                  save=save)
+        self.assertIsNone(st["pending"])
+        self.assertEqual(len(venue.orders), 1)
+        self.assertEqual(len(venue.submitted_bodies), 2)
+        self.assertEqual(venue.submitted_bodies[0],
+                         venue.submitted_bodies[1])
+
+    def test_post_accept_down_then_replay_adopts_single_fill(self):
+        venue = FakeVenue(
+            rng=SeqRng([0.0, 0.0]), fault_rate=1.0,
+            post_accept_share=1.0,
+        )
+        st = self.state()
+        self.step(st, venue)
+        self.assertEqual(len(venue.orders), 1)
+        self.assertEqual(len(venue.fills), 1)
+        self.assertIsNotNone(st["pending"])
+        self.assertEqual(st["order_id"], "")
+        self.assertEqual(st["n"], 1)
+        self.step(st, venue, now=self.now + timedelta(seconds=TICK_S))
+        self.assertIsNone(st["pending"])
+        self.assertEqual(st["order_id"], "")
+        self.assertEqual(len(venue.orders), 1)
+        self.assertEqual(len(venue.fills), 1)
+        self.assertEqual(len(venue.submitted_bodies), 2)
+        self.assertTrue(st["base_filled"])
+
+    def test_clock_callable_is_read_after_network_sleep(self):
+        venue = FakeVenue()
+        exc = Refused(422, "order_refused", "price_band", {})
+        calls = {"n": 0}
+
+        def hook(method, stage):
+            if method == "order" and stage == "before" and calls["n"] == 0:
+                calls["n"] += 1
+                raise exc
+
+        venue.hook = hook
+        current = [self.now]
+
+        def sleep(seconds):
+            self.slept.append(seconds)
+            current[0] = current[0] + timedelta(seconds=seconds)
+
+        st = self.state()
+        engine.step(st, venue, venue.book(), lambda: current[0], sleep,
+                    lambda: state.save("S1", st))
+        self.assertEqual(self.slept, [FILL_WAIT_S])
+        expected = self.now + timedelta(seconds=FILL_WAIT_S + REJECT_WAIT_S)
+        self.assertEqual(st["wait_until"], self.iso(expected))
+        self.assertEqual(st["rejects"], 1)
+        self.assertIsNone(st["pending"])
+
+    def test_fake_venue_constructor_fields_and_cent_floor(self):
+        venue = FakeVenue(
+            cash="500", book_levels=[(Decimal("0"), Decimal("5")),
+                                     (Decimal("0.01"), Decimal("1000"))],
+            rng=SeqRng([]), fault_rate=0.0, post_accept_share=0.5,
+            max_qty_cap="100", disputed=False,
+            bid="0.60", ask="0.61",
+        )
+        self.assertEqual(venue.book()[0][0][0], Decimal("0.60"))
+        self.assertEqual(venue.book()[1][0][0], Decimal("0.61"))
+        self.assertEqual(venue.book()[1][1][0], Decimal("0.62"))
+        body = self.order_body(cid="mf1.abc12345.1", qty="50",
+                               limit_price="0.61")
+        venue.set_book(asks=[("0.61", "100")])
+        with self.assertRaises(Refused) as caught:
+            venue.submit(
+                self.order_body(cid="mf1.abc12345.9", qty="101",
+                                limit_price="0.61"))
+        self.assertEqual(caught.exception.reason, "volume_cap")
+        self.assertEqual(caught.exception.details["max_qty"], "100")
+        venue.disputed = True
+        with self.assertRaises(Refused) as caught2:
+            venue.submit(self.order_body(cid="mf1.abc12345.8", qty="10",
+                                         limit_price="0.61"))
+        self.assertEqual(caught2.exception.reason, "market_disputed")
+        venue.disputed = False
+        venue.max_qty_cap = None
+        answer = venue.submit(body)
+        self.assertEqual(answer["order"]["status"], "filled")

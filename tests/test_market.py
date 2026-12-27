@@ -36,7 +36,10 @@ class MarketParsingTests(unittest.TestCase):
         self.assertIsNotNone(market._gamma_candidate(_gamma()))
         listed = _gamma(outcomes=["Yes", "No"])
         self.assertIsNotNone(market._gamma_candidate(listed))
-        for outcomes in ('["No", "Yes"]', '["Yes"]', '"Yes"', None):
+        reversed_gamma = _gamma(outcomes='["No", "Yes"]')
+        mapping, _ = market._gamma_candidate(reversed_gamma)
+        self.assertEqual(mapping, {"no": "tok-yes", "yes": "tok-no"})
+        for outcomes in ('["Yes"]', '"Yes"', None):
             self.assertIsNone(market._gamma_candidate(_gamma(outcomes=outcomes)))
         for bad in (
             _gamma(closed=True), _gamma(closed=None),
@@ -47,6 +50,22 @@ class MarketParsingTests(unittest.TestCase):
         missing = _gamma()
         del missing["closed"]
         self.assertIsNone(market._gamma_candidate(missing))
+
+    def test_outcome_map_and_event_slug(self):
+        over = _gamma(
+            outcomes='["Over", "Under"]',
+            clobTokenIds='["tok-over", "tok-under"]',
+            events=[{"slug": "match-total"}],
+        )
+        self.assertEqual(
+            market.outcome_map(over), {"over": "tok-over",
+                                       "under": "tok-under"}
+        )
+        self.assertEqual(market.event_slug(over), "match-total")
+        self.assertEqual(market.event_slug(_gamma(events=[])), "")
+        self.assertEqual(market.event_slug(_gamma(events=[{"slug": " "}])), "")
+        self.assertIsNone(market.outcome_map(_gamma(outcomes='["Yes"]')))
+        self.assertIsNone(market.outcome_map(_gamma(outcomes='["", "No"]')))
 
     def test_token_ids_v1_and_v2(self):
         gamma = _gamma(positionIds='["v2y", "v2n"]')
@@ -297,3 +316,56 @@ class ScanTests(unittest.TestCase):
         self.assertEqual(
             gamma_slugs, ["bad-slug", "empty-slug", "game-slug", "slug-one"]
         )
+
+    def test_scan_maps_non_yes_no_outcomes_and_event_slug(self):
+        assets = {
+            "items": [{
+                "slug": "total-goals",
+                "symbols": ["OV1.POLYMARKET", "UN1.POLYMARKET"],
+                "listed": True,
+            }],
+            "has_more": False,
+        }
+        records = {
+            "items": [
+                {"symbol": "OV1.POLYMARKET", "question": "Over 2.5?",
+                 "outcome": "Over",
+                 "url": "https://polymarket.com/market/total-goals/?x=1"},
+                {"symbol": "UN1.POLYMARKET", "question": "Over 2.5?",
+                 "outcome": "Under",
+                 "url": "https://polymarket.com/market/total-goals/?x=1"},
+            ]
+        }
+        gamma = [{
+            "closed": False,
+            "acceptingOrders": True,
+            "outcomes": '["Over", "Under"]',
+            "clobTokenIds": '["tok-over", "tok-under"]',
+            "endDate": "2027-01-01T04:59:00Z",
+            "events": [{"slug": "match-total-event"}],
+        }]
+
+        def fake_call(method, url, body=None, key=None):
+            if "/v1/assets" in url:
+                return 200, assets
+            if "/v1/markets" in url:
+                return 200, records
+            return 200, gamma
+
+        books_map = {
+            "tok-over": ([(Decimal("0.50"), Decimal("10"))],
+                         [(Decimal("0.55"), Decimal("20"))]),
+            "tok-under": ([(Decimal("0.40"), Decimal("10"))],
+                          [(Decimal("0.45"), Decimal("20"))]),
+        }
+        now = datetime(2026, 12, 27, 12, tzinfo=UTC)
+        with patch("bot.market.net.call", side_effect=fake_call):
+            with patch("bot.market.books", return_value=books_map):
+                rows = market.scan(now)
+        found = {row.side: row for row in rows}
+        self.assertEqual(set(found), {"OVER", "UNDER"})
+        self.assertEqual(found["OVER"].token, "tok-over")
+        self.assertEqual(found["UNDER"].token, "tok-under")
+        self.assertEqual(found["OVER"].event_slug, "match-total-event")
+        self.assertEqual(found["OVER"].theme, "match-total-event")
+        self.assertEqual(found["UNDER"].slug, "total-goals")

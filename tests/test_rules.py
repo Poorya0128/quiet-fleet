@@ -13,30 +13,72 @@ from bot.rules import (
 UTC = timezone.utc
 NOW = datetime(2026, 12, 27, 12, 0, tzinfo=UTC)
 
+VERIFIED = {
+    "strike": (
+        "us-strike-on-cuba-by-december-31", "NO", "cuba",
+        "US strike on Cuba by December 31?",
+    ),
+    "huang": (
+        "will-4-jensen-huang-affairs-be-reported-by-december-31",
+        "YES", "huang",
+        "Will 4 Jensen Huang affairs be reported by December 31?",
+    ),
+    "ceasefire": (
+        "us-x-iran-effective-ceasefire-continues-through-december-31-20261130",
+        "YES", "iran",
+        "US x Iran effective ceasefire continues through December 31?",
+    ),
+    "bitcoin": (
+        "will-satoshi-move-any-bitcoin-by-june-30-2027", "NO", "btc",
+        "Will Satoshi move any Bitcoin by June 30 2027?",
+    ),
+    "chip": (
+        "will-ai-chip-export-licensing-become-law-this-year", "NO", "chip",
+        "Will AI chip export licensing become law this year?",
+    ),
+    "israel": (
+        "israel-x-iran-ceasefire-continues-through-december-28", "YES",
+        "iran", "Israel x Iran ceasefire continues through December 28?",
+    ),
+}
+
 
 def make_row(
-    symbol="TEST-YES.POLYMARKET",
+    kind="strike",
     *,
-    slug="test-market",
-    side="YES",
-    question="Will the ceasefire continue?",
+    slug=None,
+    symbol=None,
+    side=None,
+    question=None,
     token="tok-1",
     end=None,
     game_start=None,
     bid=None,
-    ask=Decimal("0.88"),
+    ask=None,
     asks=None,
-    theme_name="other",
+    theme_name=None,
+    event_slug="",
 ):
+    base_slug, base_side, base_theme, base_question = VERIFIED[kind]
+    slug = base_slug if slug is None else slug
+    side = base_side if side is None else side
+    theme_name = base_theme if theme_name is None else theme_name
+    question = base_question if question is None else question
+    if symbol is None:
+        symbol = f"{kind.upper()}-{side}.POLYMARKET"
+    if ask is None:
+        ask = Decimal("0.88")
+    ask = Decimal(str(ask))
     if end is None:
         end = NOW + timedelta(hours=24)
     if bid is None:
         bid = ask - Decimal("0.005")
+    bid = Decimal(str(bid))
     if asks is None:
         asks = [(ask, Decimal("20000"))]
     return Row(
         slug, symbol, side, question, token, end, game_start, bid, ask,
-        asks, theme_name,
+        asks, theme_name, event_slug,
     )
 
 
@@ -49,11 +91,13 @@ class QuietSideTests(TestCase):
         ai = "Will Google have the best AI model at the end of December 2026?"
         self.assertIsNone(quiet_side(ai))
 
-    def test_yes_precedence_and_case(self):
+    def test_yes_precedence_and_word_boundaries(self):
         question = "Will the ceasefire CONTINUE to the end of the month?"
         self.assertEqual(quiet_side(question), "YES")
         self.assertEqual(quiet_side("Remain in office?"), "YES")
         self.assertEqual(quiet_side("Is X still CEO?"), "YES")
+        self.assertIsNone(quiet_side("Will X discontinue the service?"))
+        self.assertIsNone(quiet_side("Will X be remaining in office?"))
 
     def test_none_precedence_and_phrases(self):
         self.assertIsNone(quiet_side("Will X win the vote by Friday?"))
@@ -61,6 +105,28 @@ class QuietSideTests(TestCase):
         self.assertIsNone(quiet_side("Will there be a meeting by Friday?"))
         self.assertIsNone(quiet_side("o/u 2.5 in 2026?"))
         self.assertIsNone(quiet_side("Will it reach the end of season?"))
+
+    def test_by_end_of_december_is_no_not_dropped(self):
+        self.assertEqual(
+            quiet_side("Will the ceasefire hold by end of December?"), "NO"
+        )
+
+    def test_negative_phrasing_with_by_is_rejected(self):
+        self.assertIsNone(
+            quiet_side("Will X not happen by December 31?")
+        )
+        self.assertIsNone(
+            quiet_side("Will there be no deal by Friday?")
+        )
+
+    def test_counting_buckets_are_rejected(self):
+        for question in [
+            "Will 4 Jensen Huang affairs be reported by December 31?",
+            "Will 3 or more rate cuts happen by December 31?",
+            "How many seats will the party win by December 31?",
+            "Will exactly 2 storms form in 2026?",
+        ]:
+            self.assertIsNone(quiet_side(question))
 
     def test_no_phrases_and_other(self):
         for question in [
@@ -76,7 +142,7 @@ class QuietSideTests(TestCase):
 
 
 class ThemeTests(TestCase):
-    def test_guide_and_live_themes(self):
+    def test_guide_and_expanded_live_themes(self):
         cases = {
             "us-strike-on-cuba": "cuba",
             "canel-successor": "cuba",
@@ -86,16 +152,27 @@ class ThemeTests(TestCase):
             "ai-chip-licensing": "chip",
             "bitcoin-new-high": "btc",
             "best-ai-model": "ai",
+            "jensen-huang-out": "huang",
+            "nvidia-ceo": "huang",
+            "houthis-strike": "houthi",
+            "taiz-front": "houthi",
+            "yemen-talks": "houthi",
         }
         for slug, expected in cases.items():
             self.assertEqual(theme(slug), expected)
 
-    def test_first_match_fallback_and_case(self):
+    def test_first_match_fallback_event_and_case(self):
         self.assertEqual(theme("cuba-iran"), "cuba")
         self.assertEqual(theme("bitcoin-best-ai"), "btc")
         self.assertEqual(theme("ai-chip-bitcoin"), "chip")
         self.assertEqual(theme("some-other-slug"), "some-other-slug")
         self.assertEqual(theme("CUBA-VOTE"), "cuba")
+        self.assertEqual(
+            theme("will-5-affairs-happen", "huang-event-bucket"), "huang"
+        )
+        self.assertEqual(
+            theme("bucket-a", "shared-gamma-event"), "shared-gamma-event"
+        )
 
 
 class CostAndLimitTests(TestCase):
@@ -116,6 +193,11 @@ class CostAndLimitTests(TestCase):
         limit2 = limit_price(Decimal("0.29"), Decimal("0.001"))
         self.assertEqual(limit2, Decimal("0.300"))
         self.assertEqual(clip_qty(Decimal("552"), limit2), Decimal("1777.77"))
+
+    def test_one_cent_increment_fixture(self):
+        limit = limit_price(Decimal("0.885"), Decimal("0.01"))
+        self.assertEqual(limit, Decimal("0.89"))
+        self.assertEqual(clip_qty(Decimal("2000"), limit), Decimal("2234.89"))
 
     def test_limit_rounds_down_and_caps(self):
         for ask, inc, want in [("0.885", "0.01", "0.89"),
@@ -152,138 +234,172 @@ class CostAndLimitTests(TestCase):
 
 
 class PickTests(TestCase):
-    def test_base_slots_and_wrong_side(self):
-        row = make_row()
-        for slot in ("S1", "S2", "S3"):
-            self.assertEqual(pick([row], slot, set(), NOW, None), row)
-        self.assertIsNone(pick([make_row(side="NO")], "S1", set(), NOW, None))
-        s4 = make_row(
-            symbol="S4-NO.POLYMARKET",
-            side="NO",
-            ask=Decimal("0.29"),
-            question="US strike on Cuba by December 31?",
-            theme_name="cuba",
-        )
-        self.assertEqual(pick([s4], "S4", set(), NOW, None), s4)
-        self.assertIsNone(pick([row], "S4", set(), NOW, None))
+    def test_verified_side_matching(self):
+        strike = make_row("strike", ask="0.88")
+        self.assertEqual(pick([strike], "S1", set(), NOW, None), strike)
+        wrong = make_row("strike", ask="0.88", side="YES")
+        self.assertIsNone(pick([wrong], "S1", set(), NOW, None))
+        unverified = make_row("strike", ask="0.88", slug="unknown-slug")
+        self.assertIsNone(pick([unverified], "S1", set(), NOW, None))
 
-    def test_used_theme_and_spread(self):
-        row = make_row(theme_name="cuba")
+    def test_used_theme_and_spread_limits(self):
+        row = make_row("strike")
         self.assertIsNone(pick([row], "S1", {"cuba"}, NOW, None))
-        other = make_row(symbol="A-YES.POLYMARKET", theme_name="iran")
+        other = make_row("huang", ask="0.88", theme_name="huang")
         picked = pick([row, other], "S1", {"cuba"}, NOW, None)
         self.assertEqual(picked, other)
-        bad = make_row(bid=Decimal("0.849"))
-        self.assertIsNone(pick([bad], "S1", set(), NOW, None))
-        ok = make_row(bid=Decimal("0.85"))
-        self.assertEqual(pick([ok], "S1", set(), NOW, None), ok)
+        wide = make_row("strike", bid="0.849", ask="0.88")
+        self.assertIsNone(pick([wide], "S1", set(), NOW, None))
+        edge = make_row("strike", bid="0.86", ask="0.88")
+        self.assertEqual(pick([edge], "S1", set(), NOW, None), edge)
+        mid_ok = make_row("huang", ask="0.70", bid="0.685")
+        self.assertEqual(pick([mid_ok], "S2", set(), NOW, None), mid_ok)
+        mid_wide = make_row("huang", ask="0.70", bid="0.684")
+        self.assertIsNone(pick([mid_wide], "S2", set(), NOW, None))
 
-    def test_base_end_window(self):
-        short = make_row(end=NOW + timedelta(hours=11))
+    def test_event_slug_grouping_blocks_duplicate_huang(self):
+        row = make_row("huang", ask="0.70", theme_name="huang",
+                       event_slug="huang-event")
+        other = make_row("huang", slug="will-5-huang-affairs", ask="0.70",
+                         symbol="HUANG2-YES.POLYMARKET",
+                         event_slug="huang-event")
+        picked = pick([other], "S2", {"huang-event"}, NOW, None)
+        self.assertIsNone(picked)
+        self.assertEqual(pick([row], "S2", {"cuba"}, NOW, None), row)
+
+    def test_near_touch_liquidity_floor(self):
+        okay = make_row("strike", asks=[(Decimal("0.88"), Decimal("2000"))])
+        self.assertEqual(pick([okay], "S1", set(), NOW, None), okay)
+        thin = make_row(
+            "strike",
+            asks=[(Decimal("0.88"), Decimal("1704.54")),
+                  (Decimal("0.92"), Decimal("1000000"))],
+        )
+        self.assertIsNone(pick([thin], "S1", set(), NOW, None))
+
+    def test_base_end_window_is_inclusive_at_bounds(self):
+        short = make_row("strike", end=NOW + timedelta(hours=11,
+                                                       minutes=59))
         self.assertIsNone(pick([short], "S1", set(), NOW, None))
-        exact = make_row(end=NOW + timedelta(hours=12))
+        exact = make_row("strike", end=NOW + timedelta(hours=12))
         self.assertEqual(pick([exact], "S1", set(), NOW, None), exact)
-        last = make_row(end=datetime(2027, 1, 2, 11, 47, tzinfo=UTC))
+        last = make_row("strike", end=datetime(2027, 1, 2, 11, 47,
+                                               tzinfo=UTC))
         self.assertEqual(pick([last], "S1", set(), NOW, None), last)
-        late = make_row(end=datetime(2027, 1, 2, 11, 48, tzinfo=UTC))
+        late = make_row("strike", end=datetime(2027, 1, 2, 11, 48,
+                                               tzinfo=UTC))
         self.assertIsNone(pick([late], "S1", set(), NOW, None))
 
-    def test_band_boundaries_and_equal_top(self):
-        row = make_row()
+    def test_half_open_bands(self):
+        row = make_row("strike")
         with patch("bot.rules.all_in_cost", return_value=Decimal("0.80")):
             self.assertEqual(pick([row], "S1", set(), NOW, None), row)
-        with patch("bot.rules.all_in_cost", return_value=Decimal("0.96")):
+        with patch("bot.rules.all_in_cost", return_value=Decimal("0.95")):
             self.assertIsNone(pick([row], "S1", set(), NOW, None))
-        with patch("bot.rules.all_in_cost", return_value=Decimal("0.19")):
-            self.assertIsNone(pick([row], "S4", set(), NOW, None))
-        with patch("bot.rules.all_in_cost", return_value=Decimal("0.80")):
-            self.assertIsNone(pick([row], "S4", set(), NOW, None))
-        s5 = make_row(question="Will A vs B happen?", ask=Decimal("0.68"))
+        s2 = make_row("huang", ask="0.70")
+        with patch("bot.rules.all_in_cost", return_value=Decimal("0.30")):
+            self.assertEqual(pick([s2], "S2", set(), NOW, None), s2)
+        with patch("bot.rules.all_in_cost", return_value=Decimal("0.76")):
+            self.assertIsNone(pick([s2], "S2", set(), NOW, None))
+        with patch("bot.rules.all_in_cost", return_value=Decimal("0.29")):
+            self.assertIsNone(pick([s2], "S4", set(), NOW, None))
+        roll_now = datetime(2027, 1, 1, 6, 0, tzinfo=UTC)
+        roll_row = make_row("ceasefire", ask="0.70",
+                            end=datetime(2027, 1, 2, 10, 0, tzinfo=UTC))
+        with patch("bot.rules.all_in_cost", return_value=Decimal("0.55")):
+            self.assertEqual(pick([roll_row], "ROLL", set(), roll_now, None),
+                             roll_row)
         with patch("bot.rules.all_in_cost", return_value=Decimal("0.85")):
-            self.assertEqual(pick([s5], "S5", set(), NOW, None), s5)
-        with patch("bot.rules.all_in_cost", return_value=Decimal("0.86")):
-            self.assertIsNone(pick([s5], "S5", set(), NOW, None))
+            self.assertIsNone(
+                pick([roll_row], "ROLL", set(), roll_now, None)
+            )
 
     def test_s5_window_second_date_and_cap(self):
-        base = dict(question="Will A vs B happen?", ask=Decimal("0.68"))
-        row = make_row(side="NO", **base)
+        row = make_row("chip", ask="0.68")
         self.assertEqual(pick([row], "S5", set(), NOW, None), row)
         for delta in (timedelta(minutes=29), timedelta(hours=36, seconds=1)):
-            bad = make_row(end=NOW + delta, **base)
+            bad = make_row("chip", ask="0.68", end=NOW + delta)
             self.assertIsNone(pick([bad], "S5", set(), NOW, None))
         for delta in (timedelta(minutes=30), timedelta(hours=36)):
-            good = make_row(end=NOW + delta, **base)
+            good = make_row("chip", ask="0.68", end=NOW + delta)
             self.assertEqual(pick([good], "S5", set(), NOW, None), good)
-        self.assertIsNone(pick([row], "S5", set(), NOW, date(2026, 12, 28)))
-        later = make_row(end=datetime(2026, 12, 29, 0, 0, tzinfo=UTC), **base)
+        same = make_row("chip", ask="0.68",
+                        end=datetime(2026, 12, 28, 18, 0, tzinfo=UTC))
+        self.assertIsNone(pick([same], "S5", set(), NOW, date(2026, 12, 28)))
+        later = make_row("chip", ask="0.68",
+                         end=datetime(2026, 12, 29, 0, 0, tzinfo=UTC))
         picked = pick([later], "S5", set(), NOW, date(2026, 12, 28))
         self.assertEqual(picked, later)
         now2 = datetime(2026, 12, 30, 18, 0, tzinfo=UTC)
-        ok = make_row(end=datetime(2026, 12, 31, 20, 0, tzinfo=UTC), **base)
-        capped = make_row(end=datetime(2026, 12, 31, 21, 0, tzinfo=UTC), **base)
+        ok = make_row("chip", ask="0.68",
+                      end=datetime(2026, 12, 31, 20, 0, tzinfo=UTC))
+        capped = make_row("chip", ask="0.68",
+                          end=datetime(2026, 12, 31, 20, 1, tzinfo=UTC))
         self.assertEqual(pick([ok], "S5", set(), now2, None), ok)
         self.assertIsNone(pick([capped], "S5", set(), now2, None))
 
-    def test_roll_filter_window_and_sort(self):
+    def test_roll_filter_window(self):
         now = datetime(2027, 1, 1, 6, 0, tzinfo=UTC)
-        base = dict(question="Will A vs B happen?", ask=Decimal("0.68"))
-        row = make_row(end=datetime(2027, 1, 2, 10, 0, tzinfo=UTC), **base)
+        row = make_row("ceasefire", ask="0.68",
+                       end=datetime(2027, 1, 2, 10, 0, tzinfo=UTC))
         self.assertEqual(pick([row], "ROLL", set(), now, None), row)
         for end in (
             datetime(2027, 1, 1, 23, 0, tzinfo=UTC),
             datetime(2027, 1, 3, 10, 0, tzinfo=UTC),
         ):
-            bad = make_row(end=end, **base)
+            bad = make_row("ceasefire", ask="0.68", end=end)
             self.assertIsNone(pick([bad], "ROLL", set(), now, None))
         near = datetime(2027, 1, 2, 10, 0, tzinfo=UTC)
-        short = make_row(end=near + timedelta(minutes=29), **base)
-        edge = make_row(end=near + timedelta(minutes=30), **base)
+        short = make_row("ceasefire", ask="0.68",
+                         end=near + timedelta(minutes=29))
+        edge = make_row("ceasefire", ask="0.68",
+                        end=near + timedelta(minutes=30))
         self.assertIsNone(pick([short], "ROLL", set(), near, None))
         self.assertEqual(pick([edge], "ROLL", set(), near, None), edge)
-        last = make_row(end=datetime(2027, 1, 2, 20, 0, tzinfo=UTC), **base)
-        after = make_row(end=datetime(2027, 1, 2, 20, 1, tzinfo=UTC), **base)
+        last = make_row("ceasefire", ask="0.68",
+                        end=datetime(2027, 1, 2, 20, 0, tzinfo=UTC))
+        after = make_row("ceasefire", ask="0.68",
+                         end=datetime(2027, 1, 2, 20, 1, tzinfo=UTC))
         self.assertEqual(pick([last], "ROLL", set(), near, None), last)
         self.assertIsNone(pick([after], "ROLL", set(), near, None))
 
     def test_sort_ties_and_depth(self):
-        cheap = make_row(symbol="Z-YES.POLYMARKET", ask=Decimal("0.88"))
-        pricey = make_row(symbol="A-YES.POLYMARKET", ask=Decimal("0.883"))
+        cheap = make_row("strike", ask="0.88")
+        pricey = make_row("strike", ask="0.883")
         self.assertEqual(pick([pricey, cheap], "S1", set(), NOW, None), cheap)
-        a = make_row(symbol="A-YES.POLYMARKET")
-        b = make_row(symbol="B-YES.POLYMARKET")
+        a = make_row("strike", symbol="A-NO.POLYMARKET", ask="0.88")
+        b = make_row("strike", symbol="B-NO.POLYMARKET", ask="0.88")
         self.assertEqual(pick([b, a], "S1", set(), NOW, None), a)
-        deep = make_row(
-            ask=Decimal("0.80"),
-            asks=[(Decimal("0.80"), Decimal("6250"))],
+        near = make_row("huang", ask="0.70")
+        far = make_row("ceasefire", ask="0.74")
+        self.assertEqual(pick([far, near], "S2", set(), NOW, None), near)
+        deeper = make_row(
+            "huang", ask="0.70",
+            asks=[(Decimal("0.70"), Decimal("100000"))],
         )
-        self.assertEqual(pick([deep], "S1", set(), NOW, None), deep)
         shallow = make_row(
-            ask=Decimal("0.80"),
-            asks=[(Decimal("0.80"), Decimal("6249.99"))],
+            "huang", ask="0.70",
+            asks=[(Decimal("0.70"), Decimal("3000"))],
         )
-        self.assertIsNone(pick([shallow], "S1", set(), NOW, None))
-        q = "Will A vs B happen?"
-        near = make_row(symbol="A-YES.POLYMARKET", question=q,
-                        ask=Decimal("0.68"))
-        mid = make_row(symbol="Z-YES.POLYMARKET", question=q,
-                       ask=Decimal("0.69"))
-        self.assertEqual(pick([near, mid], "S5", set(), NOW, None), mid)
-        twin = make_row(symbol="B-YES.POLYMARKET", question=q,
-                        ask=Decimal("0.68"))
-        self.assertEqual(pick([twin, near], "S5", set(), NOW, None), near)
+        self.assertEqual(
+            pick([shallow, deeper], "S2", set(), NOW, None), deeper
+        )
 
     def test_game_entry_and_effective_end(self):
-        base = dict(question="Will A vs B happen?", ask=Decimal("0.68"))
         for minutes, present in ((9, False), (10, True)):
             start = NOW + timedelta(minutes=minutes)
             game = make_row(
-                game_start=start, end=start + timedelta(hours=4), **base
+                "chip", ask="0.68", game_start=start,
+                end=start + timedelta(hours=4),
             )
             got = pick([game], "S5", set(), NOW, None)
             self.assertEqual(got is not None, present)
         for hours in (7, 8):
             start = NOW + timedelta(hours=hours)
-            game = make_row(game_start=start, end=NOW + timedelta(hours=48))
+            game = make_row(
+                "strike", ask="0.88", game_start=start,
+                end=NOW + timedelta(hours=48),
+            )
             got = pick([game], "S1", set(), NOW, None)
             self.assertEqual(got is not None, hours == 8)
 

@@ -41,6 +41,13 @@ def defaults(slot):
         "roll_used": False,
         "themes": [],
         "note": "",
+        "last_hold_poll": "",
+        "game_start": "",
+        "base_filled": False,
+        "day_date": None,
+        "day_start_equity": None,
+        "sell_reason": None,
+        "cooldown_date": None,
     }
 
 
@@ -81,8 +88,14 @@ def load(slot):
             if name in raw:
                 data[name] = raw[name]
     data["slot"] = slot
-    if not isinstance(data.get("themes"), list):
+    raw_themes = data.get("themes")
+    if not isinstance(raw_themes, list):
         data["themes"] = []
+    else:
+        data["themes"] = list(dict.fromkeys(
+            name for name in raw_themes
+            if isinstance(name, str) and name
+        ))
     return data
 
 
@@ -93,6 +106,40 @@ def save(slot, data):
     path = folder / f"{slot}.json"
     tmp = folder / f"{slot}.json.tmp"
     payload = json.dumps(data, separators=(",", ":"), default=_encode) + "\n"
+    try:
+        with open(tmp, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def load_leader():
+    """Return the persisted locked leader slot, or None."""
+    path = state_dir() / "leader.json"
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError, OSError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    slot = raw.get("leader")
+    return slot if isinstance(slot, str) and slot else None
+
+
+def save_leader(slot):
+    """Persist the locked leader slot atomically in state/leader.json."""
+    folder = state_dir()
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / "leader.json"
+    tmp = folder / "leader.json.tmp"
+    payload = json.dumps({"leader": slot}, separators=(",", ":")) + "\n"
     try:
         with open(tmp, "w", encoding="utf-8") as handle:
             handle.write(payload)

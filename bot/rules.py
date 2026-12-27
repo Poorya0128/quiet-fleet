@@ -11,20 +11,35 @@ from .const import (
     CLIP_MAX,
     CLIP_MIN,
     COST_PAD,
-    DEPTH_MIN,
     FEE,
     LIMIT_PAD,
+    NEAR_MIN,
     ROLL_END_MAX,
+    ROLL_TARGET,
     S5_END_MAX,
     SPREAD_MAX,
+    SPREAD_TIGHT,
+    TOURNAMENT_TARGET,
+    VERIFIED_SIDES,
 )
 
-_YES_RE = re.compile(r"continue|remain|still")
-_NONE_RE = re.compile(r"\bend of\b|\bvs\b|o/u|win the|meeting")
+_YES_RE = re.compile(
+    r"\b(?:continue|continues|continuing|remain|remains|still)\b"
+)
+_NONE_RE = re.compile(r"\bvs\b|o/u|win the|meeting")
 _NO_RE = re.compile(
     r"\bby\b|\bbefore\b|\bin 2026\b|\bin december\b|\bthis year\b|\bout\b"
 )
+_NEG_BY_RE = re.compile(
+    r"\b(?:not|no)\b.*\bby\b|\bby\b.*\b(?:not|no)\b"
+)
+_COUNT_RE = re.compile(
+    r"\bhow many\b|\bwill\s+(?:at least\s+|more than\s+|fewer than\s+|"
+    r"less than\s+|exactly\s+)?\d+\b|\bexactly\s+\d+\b|\b\d+\s+or\s+more\b"
+)
 _THEME_RES = (
+    (re.compile(r"huang|nvidia"), "huang"),
+    (re.compile(r"houthis|taiz|yemen"), "houthi"),
     (re.compile(r"cuba|canel"), "cuba"),
     (re.compile(r"iran|hormuz"), "iran"),
     (re.compile(r"export-control|ai-chip"), "chip"),
@@ -32,7 +47,6 @@ _THEME_RES = (
     (re.compile(r"best-ai"), "ai"),
 )
 
-_TARGET_COST = Decimal("0.70")
 _ROLL_DATE = date(2027, 1, 2)
 _GAME_MARGIN = timedelta(minutes=10)
 _BASE_MARGIN = timedelta(hours=12)
@@ -54,10 +68,16 @@ class Row:
     ask: Decimal
     asks: list
     theme: str
+    event_slug: str = ""
 
 
 def quiet_side(question: str) -> str | None:
+    """Advisory screener only; live trades use the verified watchlist."""
     text = question.lower()
+    if _COUNT_RE.search(text):
+        return None
+    if _NEG_BY_RE.search(text):
+        return None
     if _YES_RE.search(text):
         return "YES"
     if _NONE_RE.search(text):
@@ -67,12 +87,18 @@ def quiet_side(question: str) -> str | None:
     return None
 
 
-def theme(slug: str) -> str:
-    text = slug.lower()
+def theme(slug: str, event_slug: str = "") -> str:
+    """Group correlated contracts by Gamma event and keyword rules."""
+    text = f"{event_slug} {slug}".lower()
     for pattern, name in _THEME_RES:
         if pattern.search(text):
             return name
-    return slug
+    return event_slug or slug
+
+
+def is_verified(row: Row) -> bool:
+    """True only when (slug, side) is an explicit verified pair."""
+    return VERIFIED_SIDES.get(row.slug) == row.side
 
 
 def all_in_cost(ask: Decimal) -> Decimal:
@@ -138,6 +164,12 @@ def _row_end(row: Row) -> datetime:
     return row.end
 
 
+def _after_date(value):
+    if value is None:
+        return None
+    return value.date() if isinstance(value, datetime) else value
+
+
 def pick(
     rows: list,
     slot: str,
@@ -149,24 +181,25 @@ def pick(
         raise ValueError(f"unknown slot: {slot}")
     low, high = BANDS[slot]
     base = slot in ("S1", "S2", "S3", "S4")
+    tight = low < Decimal("0.80")
+    max_spread = SPREAD_TIGHT if tight else SPREAD_MAX
+    priority = {slug: index for index, slug in enumerate(VERIFIED_SIDES)}
     best = None
     best_key = None
     for row in rows:
-        if row.theme in used:
+        if not is_verified(row):
+            continue
+        row_theme = theme(row.slug, row.event_slug) if row.event_slug \
+            else row.theme
+        if row.theme in used or row_theme in used:
             continue
         cost = all_in_cost(row.ask)
-        if cost < low:
+        if not (low <= cost < high):
             continue
-        if base:
-            if cost >= high:
-                continue
-        elif cost > high:
+        if row.ask - row.bid > max_spread:
             continue
-        if base and quiet_side(row.question) != row.side:
-            continue
-        if row.ask - row.bid > SPREAD_MAX:
-            continue
-        if _ask_total(row.asks) < Decimal(DEPTH_MIN):
+        near = near_usd(row.asks, row.ask)
+        if near < NEAR_MIN:
             continue
         end = _row_end(row)
         if row.game_start is not None:
@@ -180,19 +213,21 @@ def pick(
                 continue
             if end > S5_END_MAX:
                 continue
-            if after is not None:
-                after_date = after.date() if isinstance(after, datetime) else after
-                if end.date() <= after_date:
-                    continue
+            after_date = _after_date(after)
+            if after_date is not None and row.end.date() <= after_date:
+                continue
         else:
             if end.date() != _ROLL_DATE:
                 continue
             if end < now + _ROLL_NEAR or end > ROLL_END_MAX:
                 continue
-        if base:
+        spread = row.ask - row.bid
+        rank = priority.get(row.slug, len(priority))
+        if slot == "S1":
             key = (cost, row.symbol)
         else:
-            key = (abs(cost - _TARGET_COST), row.symbol)
+            target = TOURNAMENT_TARGET if slot != "ROLL" else ROLL_TARGET
+            key = (abs(cost - target), -near, spread, rank, row.symbol)
         if best_key is None or key < best_key:
             best_key = key
             best = row

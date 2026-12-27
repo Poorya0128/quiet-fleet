@@ -1,0 +1,22 @@
+[Unit]
+Description=quiet fleet paper trading bot
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+# HUMAN: replace <VPS_USER> on the installed copy with the VPS user.
+User=<VPS_USER>
+WorkingDirectory=/home/<VPS_USER>/quiet-fleet
+Environment=STATE_DIR=/home/<VPS_USER>/quiet-fleet-state
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3.13 -m bot.fleet
+Restart=always
+RestartSec=10
+TimeoutStopSec=90
+MemoryMax=512M
+CPUQuota=50%
+TasksMax=32
+
+[Install]
+WantedBy=multi-user.target

@@ -25,33 +25,33 @@ def _refused(status, payload):
     body = payload if isinstance(payload, dict) else {}
     raw_details = body.get("details")
     details = raw_details if isinstance(raw_details, dict) else {}
-    code = body.get("code") or body.get("error") or ""
-    reason = (
-        body.get("reason")
-        or details.get("reason")
-        or body.get("message")
-        or code
-        or f"HTTP {status}"
-    )
+    code = body.get("code") or ""
+    reason = details.get("reason") or body.get("message") or ""
     return Refused(status, str(code), str(reason), details)
 
 
 def _iso(stamp):
+    if isinstance(stamp, str):
+        return stamp
     return stamp.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 class Venue:
     """One predicted.gg agent: account, orders and window."""
 
-    def __init__(self, handle, key):
+    def __init__(self, handle, key, tries=7):
         self.handle = handle
         self.key = key
+        self.tries = tries
 
-    def _call(self, method, path, body=None, query=None):
+    def _call(self, method, path, body=None, query=None, auth=True):
         url = BASE + path
         if query:
             url += "?" + urlencode(query)
-        status, payload = net.call(method, url, body=body, key=self.key)
+        key = self.key if auth else None
+        status, payload = net.call(
+            method, url, body=body, key=key, tries=self.tries
+        )
         if 400 <= status < 500 and status != 429:
             raise _refused(status, payload)
         if not (200 <= status < 300):
@@ -141,12 +141,12 @@ class Venue:
             before = nxt
         return best
 
-    def window(self):
-        """GET /v1/agents/{handle}/window for the full race window."""
+    def window(self, from_ts=WIN_FROM, to_ts=WIN_TO):
+        """Public GET /v1/agents/{handle}/window for a time range."""
         query = {
-            "from": _iso(WIN_FROM),
-            "to": _iso(WIN_TO),
+            "from": _iso(from_ts),
+            "to": _iso(to_ts),
             "class": "prediction",
         }
         path = f"/v1/agents/{quote(self.handle, safe='')}/window"
-        return self._call("GET", path, query=query)
+        return self._call("GET", path, query=query, auth=False)

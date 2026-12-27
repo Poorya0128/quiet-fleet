@@ -6,6 +6,7 @@ import os
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
@@ -293,7 +294,32 @@ class BindTests(unittest.TestCase):
                 "class": ["prediction"],
             },
         )
-        self.assertEqual(call.call_args.kwargs["key"], KEY)
+        self.assertIsNone(call.call_args.kwargs["key"])
+
+    def test_parse_env_skips_comments_and_splits_first_equal(self):
+        text = (
+            "# comment\n\n  A = 'one=two'  \n"
+            "B=\"quoted\"\nC=plain\n#D=nope\nINVALID\n"
+        )
+        self.assertEqual(
+            bind.parse_env(text),
+            {"A": "one=two", "B": "quoted", "C": "plain"},
+        )
+
+    def test_venue_window_accepts_custom_range(self):
+        start = datetime(2026, 12, 27, 0, 0, tzinfo=timezone.utc)
+        end = datetime(2026, 12, 28, 0, 0, tzinfo=timezone.utc)
+        with patch("bot.venue.net.call", return_value=(200, {})) as call:
+            Venue(HANDLE, KEY).window(start, end)
+        query = parse_qs(urlsplit(call.call_args.args[1]).query)
+        self.assertEqual(
+            query,
+            {
+                "from": ["2026-12-27T00:00:00Z"],
+                "to": ["2026-12-28T00:00:00Z"],
+                "class": ["prediction"],
+            },
+        )
 
 
 if __name__ == "__main__":

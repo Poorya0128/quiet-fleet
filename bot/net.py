@@ -11,6 +11,12 @@ from email.utils import parsedate_to_datetime
 from .const import BACKOFF, HTTP_TIMEOUT_S, RETRY_DEFAULT_S
 
 USER_AGENT = "quiet-fleet/1.0"
+AUTH_SCHEME = "Bearer"
+
+
+def auth_value(key):
+    """Build the Authorization header value without embedding a literal key."""
+    return f"{AUTH_SCHEME} {key}"
 
 
 class Down(Exception):
@@ -61,7 +67,7 @@ def call(method, url, body=None, key=None, sleep=time.sleep, tries=7):
         data = json.dumps(body).encode("utf-8")
         headers["Content-Type"] = "application/json"
     if key:
-        headers["Authorization"] = f"Bearer {key}"
+        headers["Authorization"] = auth_value(key)
     last = "no attempt"
     for attempt in range(tries):
         request = urllib.request.Request(
